@@ -7,10 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2026.12.29] - 2026-12-29
+
 ### Fixed
-- `npx @open330/agt` failed with `agt: not found` on older npm versions (seen
-  from 9.9 to 11.6), because the platform packages declared the same `agt`
-  command as the main package.
+- `npx @open330/agt` and project installs had no `agt` command on older npm
+  versions (seen from 9.9 to 11.6), because the platform packages declared the
+  same `agt` command as the main package.
+- A symbolic link anywhere in a GitHub repository no longer blocks remote
+  installs from it. agt does not install links; it warns about the ones it left
+  out, naming up to five. It still refuses a skill or persona that is itself a
+  link or whose `SKILL.md` or `PERSONA.md` is one, a persona directory without
+  `PERSONA.md` that has a linked `.md` other than `README.md`, `CLAUDE.md` or
+  `AGENTS.md`, and a profile install when a `.yml` at the repository root is a
+  link.
 
 ## [2026.12.28] - 2026-12-28
 
