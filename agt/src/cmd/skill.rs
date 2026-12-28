@@ -579,7 +579,16 @@ where
 
 /// Profiles can come from any `.yml` at the repository root. When one is a link
 /// it was left out, and a built-in profile could be installed in its place.
-fn ensure_profiles_are_not_links(links: &[PathBuf]) -> Result<()> {
+/// `all` alone reads no profiles file, so a link does not block it.
+fn ensure_profiles_are_not_links(profile_name: &str, links: &[PathBuf]) -> Result<()> {
+    if profile_name
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .all(|name| name == "all")
+    {
+        return Ok(());
+    }
     if let Some(link) = links.iter().find(|link| {
         link.components().count() == 1 && link.extension().is_some_and(|ext| ext == "yml")
     }) {
@@ -661,7 +670,7 @@ fn install_remote_repo(
             ),
         }
     } else if let Some(profile_name) = profile {
-        ensure_profiles_are_not_links(&links)?;
+        ensure_profiles_are_not_links(profile_name, &links)?;
         config::resolve_profile(profile_name, &repo_root)?.skills
     } else if is_tty {
         let local_installed = installed_skill_names(&config::skill_target(false, agent));
@@ -675,7 +684,7 @@ fn install_remote_repo(
 
         match selection {
             ui::interactive::InteractiveSelection::Profile(prof_name) => {
-                ensure_profiles_are_not_links(&links)?;
+                ensure_profiles_are_not_links(&prof_name, &links)?;
                 let resolved = config::resolve_profile(&prof_name, &repo_root)?;
                 if !ui::interactive::confirm_install(&resolved.skills, global)? {
                     ui::info("Installation cancelled.");
@@ -2898,10 +2907,16 @@ mod tests {
 
     #[test]
     fn linked_root_profiles_file_blocks_profile_installs() {
-        ensure_profiles_are_not_links(&["CLAUDE.md".into(), "docs/profiles.yml".into()]).unwrap();
+        let check = |name: &str, link: &str| ensure_profiles_are_not_links(name, &[link.into()]);
+        check("core", "CLAUDE.md").unwrap();
+        check("core", "docs/profiles.yml").unwrap();
         for link in ["profiles.yml", "team.yml"] {
-            let error = ensure_profiles_are_not_links(&[link.into()]).unwrap_err();
-            assert!(error.to_string().contains("is a link"));
+            for name in ["core", "core,all"] {
+                let error = check(name, link).unwrap_err();
+                assert!(error.to_string().contains("is a link"));
+            }
+            check("all", link).unwrap();
+            check(" all, ", link).unwrap();
         }
     }
 
