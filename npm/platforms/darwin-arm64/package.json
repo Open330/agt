@@ -1,6 +1,6 @@
 {
   "name": "@open330/agt-darwin-arm64",
-  "version": "2026.10.1",
+  "version": "2026.12.28",
   "description": "agt binary for macOS Apple Silicon (arm64)",
   "os": ["darwin"],
   "cpu": ["arm64"],

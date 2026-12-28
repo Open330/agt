@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2026.12.28] - 2026-12-28
+
 ### Added
 - `agt outdated` lists declared skills whose upstream tree changed.
   `agt update` moves pins after a change review: documentation-only updates

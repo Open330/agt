@@ -1,6 +1,6 @@
 [package]
 name = "agt"
-version = "2026.10.1"
+version = "2026.12.28"
 edition = "2021"
 description = "agt — A modular toolkit for extending AI coding agents"
 license = "MIT"
