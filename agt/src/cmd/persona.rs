@@ -498,8 +498,17 @@ fn ensure_remote_persona_file(source: &Path, path: &str, links: &[PathBuf]) -> R
     if !source.is_dir() {
         return Ok(());
     }
-    if links.contains(&Path::new(path).join("PERSONA.md")) {
-        bail!("PERSONA.md in {path:?} is a link, and agt does not install links");
+    if source.join("PERSONA.md").is_file() {
+        return Ok(());
+    }
+    // Without PERSONA.md any .md can be the persona, so a linked one may be it.
+    if let Some(link) = links.iter().find(|link| {
+        link.parent() == Some(Path::new(path)) && link.extension().is_some_and(|ext| ext == "md")
+    }) {
+        bail!(
+            "{:?} is a link, and agt does not install links",
+            link.display().to_string()
+        );
     }
     let has_markdown = fs::read_dir(source)?
         .flatten()
@@ -1368,8 +1377,13 @@ mod tests {
 
         fs::write(temp.path().join("notes.md"), "notes").unwrap();
         check(&[PathBuf::from("personas/q/PERSONA.md")]).unwrap();
-        let error = check(&[PathBuf::from("personas/p/PERSONA.md")]).unwrap_err();
-        assert!(error.to_string().contains("is a link"));
+        for link in ["personas/p/PERSONA.md", "personas/p/reviewer.md"] {
+            let error = check(&[PathBuf::from(link)]).unwrap_err();
+            assert!(error.to_string().contains("is a link"));
+        }
+
+        fs::write(temp.path().join("PERSONA.md"), "persona").unwrap();
+        check(&[PathBuf::from("personas/p/extra.md")]).unwrap();
     }
 
     #[test]
