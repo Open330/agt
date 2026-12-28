@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Releases publish to npm through trusted publishing (OIDC) with provenance
   instead of a long-lived `NPM_TOKEN` secret.
 
+### Fixed
+- Remote skill and profile installs failed with "Download failed" in 2026.10.1,
+  and single-persona installs fetched only `PERSONA.md`, because the pax global
+  header in GitHub tarballs was rejected.
+
 ### Deprecated
 - `agt skill install --from` for single skills. Use `agt add skill` or
   `gh skill install`. Remote profile installs are unchanged.
