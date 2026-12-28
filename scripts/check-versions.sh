@@ -4,6 +4,7 @@
 # Source of truth: agt/Cargo.toml [package].version
 # Checked against: agt/Cargo.lock, npm/package.json, npm/platforms/*/package.json
 #                  and npm/package.json optionalDependencies.
+# Also checks that no platform package declares a command.
 #
 # Usage:
 #   scripts/check-versions.sh            # validate consistency, print version
@@ -52,6 +53,15 @@ for manifest in npm/package.json npm/platforms/*/package.json; do
   manifest_version="$(node -p "require('./$manifest').version")"
   if [ "$manifest_version" != "$cargo_version" ]; then
     echo "Version mismatch: $manifest=$manifest_version, agt/Cargo.toml=$cargo_version" >&2
+    exit 1
+  fi
+done
+
+# Older npm versions drop the wrapper's `agt` link when a skipped platform
+# package declares the same command, which breaks `npx @open330/agt`.
+for manifest in npm/platforms/*/package.json; do
+  if [ "$(node -p "require('./$manifest').bin === undefined")" != true ]; then
+    echo "$manifest must not declare bin" >&2
     exit 1
   fi
 done

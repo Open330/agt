@@ -4,9 +4,6 @@
   "description": "agt binary for macOS Apple Silicon (arm64)",
   "os": ["darwin"],
   "cpu": ["arm64"],
-  "bin": {
-    "agt": "bin/agt"
-  },
   "repository": {
     "type": "git",
     "url": "https://github.com/Open330/agt"
