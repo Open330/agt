@@ -391,7 +391,7 @@ fn install_remote(
 
     ui::info(&format!("Downloading {}...", spec));
 
-    let (tmp_dir, source_path) = remote::fetch_dir(&spec)?;
+    let (tmp_dir, source_path, _) = remote::fetch_dir(&spec)?;
 
     // Verify it's a skill (has SKILL.md)
     if !source_path.join("SKILL.md").exists() {
@@ -577,6 +577,29 @@ where
     })
 }
 
+/// Profiles can come from any `.yml` at the repository root. When one is a link
+/// it was left out, and a built-in profile could be installed in its place.
+/// `all` alone reads no profiles file, so a link does not block it.
+fn ensure_profiles_are_not_links(profile_name: &str, links: &[PathBuf]) -> Result<()> {
+    if profile_name
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .all(|name| name == "all")
+    {
+        return Ok(());
+    }
+    if let Some(link) = links.iter().find(|link| {
+        link.components().count() == 1 && link.extension().is_some_and(|ext| ext == "yml")
+    }) {
+        bail!(
+            "{:?} is a link, so the repository's profiles cannot be read. Install skills by path instead",
+            link.display().to_string()
+        );
+    }
+    Ok(())
+}
+
 fn install_remote_repo(
     spec: &remote::RemoteSpec,
     global: bool,
@@ -590,7 +613,7 @@ fn install_remote_repo(
         "Downloading {}/{}@{}...",
         spec.owner, spec.repo, spec.git_ref
     ));
-    let (tmp_dir, repo_root) = remote::fetch_dir(spec)?;
+    let (tmp_dir, repo_root, links) = remote::fetch_dir(spec)?;
 
     // Discover skills in the repo (directories containing SKILL.md)
     let groups = config::skill_groups(&repo_root);
@@ -647,6 +670,7 @@ fn install_remote_repo(
             ),
         }
     } else if let Some(profile_name) = profile {
+        ensure_profiles_are_not_links(profile_name, &links)?;
         config::resolve_profile(profile_name, &repo_root)?.skills
     } else if is_tty {
         let local_installed = installed_skill_names(&config::skill_target(false, agent));
@@ -660,6 +684,7 @@ fn install_remote_repo(
 
         match selection {
             ui::interactive::InteractiveSelection::Profile(prof_name) => {
+                ensure_profiles_are_not_links(&prof_name, &links)?;
                 let resolved = config::resolve_profile(&prof_name, &repo_root)?;
                 if !ui::interactive::confirm_install(&resolved.skills, global)? {
                     ui::info("Installation cancelled.");
@@ -2536,7 +2561,7 @@ fn update_single_skill(
         display_name, scope, spec
     ));
 
-    let (tmp_dir, source_path) = remote::fetch_dir(&spec)?;
+    let (tmp_dir, source_path, _) = remote::fetch_dir(&spec)?;
 
     if !source_path.join("SKILL.md").exists() {
         bail!("Remote source no longer contains SKILL.md");
@@ -2865,13 +2890,13 @@ fn print_flat(entries: &[serde_json::Value]) {
 #[cfg(test)]
 mod tests {
     use super::{
-        collect_directory_paths, ensure_update_success, find_all_remote_skills,
-        find_update_targets, install_profile_entries_with, install_remote_skill_from_source_with,
-        install_selected_entries_with, install_single_local_skill_link,
-        install_single_local_skill_link_with, remote_skill_group, run_manifest_setup,
-        run_manifest_setup_with, skills_named, uninstall_from_target, update_skill_batch,
-        update_target_dir_exists, validate_skill_install_plan, validate_uninstall_selector,
-        validate_update_path, ManifestSource,
+        collect_directory_paths, ensure_profiles_are_not_links, ensure_update_success,
+        find_all_remote_skills, find_update_targets, install_profile_entries_with,
+        install_remote_skill_from_source_with, install_selected_entries_with,
+        install_single_local_skill_link, install_single_local_skill_link_with, remote_skill_group,
+        run_manifest_setup, run_manifest_setup_with, skills_named, uninstall_from_target,
+        update_skill_batch, update_target_dir_exists, validate_skill_install_plan,
+        validate_uninstall_selector, validate_update_path, ManifestSource,
     };
     use crate::config::SkillAgent;
     use anyhow::bail;
@@ -2879,6 +2904,21 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
+
+    #[test]
+    fn linked_root_profiles_file_blocks_profile_installs() {
+        let check = |name: &str, link: &str| ensure_profiles_are_not_links(name, &[link.into()]);
+        check("core", "CLAUDE.md").unwrap();
+        check("core", "docs/profiles.yml").unwrap();
+        for link in ["profiles.yml", "team.yml"] {
+            for name in ["core", "core,all"] {
+                let error = check(name, link).unwrap_err();
+                assert!(error.to_string().contains("is a link"));
+            }
+            check("all", link).unwrap();
+            check(" all, ", link).unwrap();
+        }
+    }
 
     #[test]
     fn forced_local_skill_install_replaces_existing_entry_with_link() {

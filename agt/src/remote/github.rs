@@ -7,6 +7,8 @@ use std::process::Command;
 use tar::Archive;
 use tempfile::TempDir;
 
+use crate::ui;
+
 /// Resolve a GitHub token from environment or `gh auth token`.
 fn get_github_token() -> Option<String> {
     if let Ok(t) = std::env::var("GITHUB_TOKEN") {
@@ -256,10 +258,18 @@ fn read_bounded(mut reader: impl Read, max_size: u64, resource: &str) -> Result<
     Ok(body)
 }
 
-fn extract_archive(reader: impl Read, destination: &Path, limits: ArchiveLimits) -> Result<()> {
+/// Extract regular files and directories, and return the paths of the links it
+/// left out. Links are never created: one could point outside the extraction
+/// directory, and a later entry could then be written through it.
+fn extract_archive(
+    reader: impl Read,
+    destination: &Path,
+    limits: ArchiveLimits,
+) -> Result<Vec<PathBuf>> {
     let mut archive = Archive::new(BoundedReader::new(reader, limits.max_archive_size));
     let mut entry_count = 0u64;
     let mut extracted_size = 0u64;
+    let mut skipped_links = Vec::new();
 
     for entry in archive
         .entries()
@@ -275,7 +285,8 @@ fn extract_archive(reader: impl Read, destination: &Path, limits: ArchiveLimits)
 
         let entry_type = entry.header().entry_type();
         let is_global_header = entry_type.is_pax_global_extensions();
-        if !entry_type.is_file() && !entry_type.is_dir() && !is_global_header {
+        let is_link = entry_type.is_symlink() || entry_type.is_hard_link();
+        if !entry_type.is_file() && !entry_type.is_dir() && !is_global_header && !is_link {
             bail!("Archive contains unsupported entry type");
         }
 
@@ -305,6 +316,11 @@ fn extract_archive(reader: impl Read, destination: &Path, limits: ArchiveLimits)
         if is_global_header {
             continue;
         }
+        if is_link {
+            let path = entry.path().context("Invalid archive link path")?;
+            skipped_links.push(path.into_owned());
+            continue;
+        }
 
         if !entry
             .unpack_in(destination)
@@ -314,10 +330,76 @@ fn extract_archive(reader: impl Read, destination: &Path, limits: ArchiveLimits)
         }
     }
 
+    Ok(skipped_links)
+}
+
+/// Links below `path`, relative to the repository root. GitHub puts every
+/// entry under one `<owner>-<repo>-<commit>` directory, which is dropped here.
+fn links_under(links: &[PathBuf], path: &str) -> Vec<PathBuf> {
+    links
+        .iter()
+        .map(|link| link.components().skip(1).collect::<PathBuf>())
+        .filter(|link| link.starts_with(path))
+        .collect()
+}
+
+/// The link that `path` is, or goes through, relative to the repository root.
+fn link_on_path(links: &[PathBuf], path: &str) -> Option<PathBuf> {
+    links
+        .iter()
+        .map(|link| link.components().skip(1).collect::<PathBuf>())
+        .find(|link| Path::new(path).starts_with(link))
+}
+
+/// Name the left-out links. The names come from the repository, so they are
+/// quoted with control characters escaped before they reach the terminal.
+fn describe_links(links: &[PathBuf]) -> String {
+    let shown = links
+        .iter()
+        .take(5)
+        .map(|link| format!("{:?}", link.display().to_string()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    match links.len().saturating_sub(5) {
+        0 => shown,
+        n => format!("{shown} and {n} more"),
+    }
+}
+
+/// Whether a Git tree listing from the GitHub API has `name` as a regular file.
+fn tree_has_regular_file(tree: &serde_json::Value, name: &str) -> bool {
+    tree["tree"].as_array().is_some_and(|entries| {
+        entries.iter().any(|entry| {
+            entry["path"] == name
+                && entry["mode"]
+                    .as_str()
+                    .is_some_and(|mode| mode.starts_with("100"))
+        })
+    })
+}
+
+/// Fail unless `spec.path` is a regular file. raw.githubusercontent.com answers
+/// for a link with the path it points to, which must not pass as file content.
+fn ensure_regular_file(spec: &RemoteSpec) -> Result<()> {
+    let (directory, name) = spec.path.rsplit_once('/').unwrap_or(("", &spec.path));
+    let url = format!(
+        "https://api.github.com/repos/{}/{}/git/trees/{}:{}",
+        spec.owner, spec.repo, spec.git_ref, directory
+    );
+    let response = authed_get(&url)
+        .set("Accept", "application/vnd.github+json")
+        .set("User-Agent", "agt-cli")
+        .call()
+        .with_context(|| format!("Failed to look up {}", spec.path))?;
+    let body = read_bounded(response.into_reader(), MAX_FILE_SIZE, "response")?;
+    let tree = serde_json::from_slice(&body).context("Invalid GitHub tree response")?;
+    if !tree_has_regular_file(&tree, name) {
+        bail!("{:?} is not a regular file in {}", name, directory);
+    }
     Ok(())
 }
 
-/// Download a single file from raw.githubusercontent.com
+/// Download a single regular file from raw.githubusercontent.com
 pub fn fetch_file(spec: &RemoteSpec) -> Result<Vec<u8>> {
     validate_source_path(&spec.path)?;
     if spec.path.is_empty() {
@@ -327,6 +409,8 @@ pub fn fetch_file(spec: &RemoteSpec) -> Result<Vec<u8>> {
     let spinner = indicatif::ProgressBar::new_spinner();
     spinner.set_message(format!("Fetching {}...", spec.path));
     spinner.enable_steady_tick(std::time::Duration::from_millis(80));
+
+    ensure_regular_file(spec)?;
 
     let url = format!(
         "https://raw.githubusercontent.com/{}/{}/{}/{}",
@@ -344,9 +428,10 @@ pub fn fetch_file(spec: &RemoteSpec) -> Result<Vec<u8>> {
 }
 
 /// Download a directory from GitHub tarball, extract to a temp directory.
-/// Returns (TempDir, path_to_extracted_content).
+/// Returns (TempDir, path_to_extracted_content, links left out of that content),
+/// with the links relative to the repository root.
 /// The TempDir must be kept alive by the caller — dropping it cleans up.
-pub fn fetch_dir(spec: &RemoteSpec) -> Result<(TempDir, PathBuf)> {
+pub fn fetch_dir(spec: &RemoteSpec) -> Result<(TempDir, PathBuf, Vec<PathBuf>)> {
     validate_source_path(&spec.path)?;
 
     let spinner = indicatif::ProgressBar::new_spinner();
@@ -375,6 +460,7 @@ pub fn fetch_dir(spec: &RemoteSpec) -> Result<(TempDir, PathBuf)> {
     ];
 
     let mut extracted_root: Option<PathBuf> = None;
+    let mut skipped_links = Vec::new();
 
     for url in &urls {
         // Clean previous attempt
@@ -403,9 +489,10 @@ pub fn fetch_dir(spec: &RemoteSpec) -> Result<(TempDir, PathBuf)> {
         };
         let decoder = GzDecoder::new(Cursor::new(compressed));
 
-        if extract_archive(decoder, tmp_dir.path(), ARCHIVE_LIMITS).is_err() {
-            continue;
-        }
+        skipped_links = match extract_archive(decoder, tmp_dir.path(), ARCHIVE_LIMITS) {
+            Ok(links) => links,
+            Err(_) => continue,
+        };
 
         // Find extracted root directory
         if let Ok(entries) = fs::read_dir(tmp_dir.path()) {
@@ -431,6 +518,15 @@ pub fn fetch_dir(spec: &RemoteSpec) -> Result<(TempDir, PathBuf)> {
     ))?;
 
     let target_path = select_extracted_path(&root, &spec.path).with_context(|| {
+        if let Some(link) = link_on_path(&skipped_links, &spec.path) {
+            return format!(
+                "{:?} is a link in {}/{}@{}, and agt does not follow links. Use the path it points to",
+                link.display().to_string(),
+                spec.owner,
+                spec.repo,
+                spec.git_ref
+            );
+        }
         format!(
             "Invalid path '{}' in {}/{}@{}",
             spec.path, spec.owner, spec.repo, spec.git_ref
@@ -438,7 +534,18 @@ pub fn fetch_dir(spec: &RemoteSpec) -> Result<(TempDir, PathBuf)> {
     })?;
 
     spinner.finish_and_clear();
-    Ok((tmp_dir, target_path))
+
+    let links = links_under(&skipped_links, &spec.path);
+    if !links.is_empty() {
+        ui::warn(&format!(
+            "Links are not installed. Left out of {}/{}: {}",
+            spec.owner,
+            spec.repo,
+            describe_links(&links)
+        ));
+    }
+
+    Ok((tmp_dir, target_path, links))
 }
 
 /// Write .remote-source metadata file
@@ -865,13 +972,12 @@ mod tests {
         {
             let mut builder = tar::Builder::new(&mut archive);
             let mut header = tar::Header::new_gnu();
-            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_entry_type(tar::EntryType::Fifo);
             header.set_size(0);
-            header.set_mode(0o777);
-            header.set_link_name("outside").unwrap();
+            header.set_mode(0o644);
             header.set_cksum();
             builder
-                .append_data(&mut header, "repo/link", std::io::empty())
+                .append_data(&mut header, "repo/pipe", std::io::empty())
                 .unwrap();
             builder.finish().unwrap();
         }
@@ -889,7 +995,96 @@ mod tests {
         .unwrap_err();
 
         assert!(error.to_string().contains("unsupported entry type"));
-        assert!(!temp.path().join("repo/link").exists());
+        assert!(!temp.path().join("repo/pipe").exists());
+    }
+
+    #[test]
+    fn only_regular_tree_entries_count_as_files() {
+        let tree = serde_json::json!({"tree": [
+            {"path": "file.md", "mode": "100644"},
+            {"path": "run.sh", "mode": "100755"},
+            {"path": "link.md", "mode": "120000"},
+            {"path": "dir", "mode": "040000"},
+        ]});
+        assert!(tree_has_regular_file(&tree, "file.md"));
+        assert!(tree_has_regular_file(&tree, "run.sh"));
+        for name in ["link.md", "dir", "missing.md"] {
+            assert!(!tree_has_regular_file(&tree, name), "{name}");
+        }
+        assert!(!tree_has_regular_file(&serde_json::json!({}), "file.md"));
+    }
+
+    #[test]
+    #[ignore = "uses the network"]
+    fn fetch_file_refuses_a_link_on_github() {
+        let fetch =
+            |path| fetch_file(&parse_spec(&format!("vercel-labs/agent-skills/{path}")).unwrap());
+        assert!(fetch("AGENTS.md").unwrap().len() > 100);
+        let error = fetch("CLAUDE.md").unwrap_err();
+        assert!(
+            error.to_string().contains("not a regular file"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn link_names_are_escaped_and_capped() {
+        let mut links = vec![PathBuf::from("a\u{1b}[2K\r\nb")];
+        assert_eq!(describe_links(&links), r#""a\u{1b}[2K\r\nb""#);
+
+        links.extend((0..6).map(|n| PathBuf::from(format!("l{n}"))));
+        let text = describe_links(&links);
+        assert!(text.ends_with("\"l3\" and 2 more"), "{text}");
+    }
+
+    #[test]
+    fn archive_extraction_skips_links_without_following_them() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let outside = temp.path().join("outside");
+        let destination = temp.path().join("destination");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&destination).unwrap();
+
+        let mut archive = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut archive);
+            for (kind, path, target) in [
+                (tar::EntryType::Symlink, "repo/a/dir", outside.as_path()),
+                (tar::EntryType::Link, "repo/b/hard", Path::new("repo/file")),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(kind);
+                header.set_size(0);
+                header.set_mode(0o777);
+                builder.append_link(&mut header, path, target).unwrap();
+            }
+            for path in ["repo/a/dir/through", "repo/file"] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(4);
+                header.set_mode(0o644);
+                builder
+                    .append_data(&mut header, path, &b"1234"[..])
+                    .unwrap();
+            }
+            builder.finish().unwrap();
+        }
+
+        let links = extract_archive(Cursor::new(&archive), &destination, ARCHIVE_LIMITS).unwrap();
+
+        assert_eq!(
+            links_under(&links, ""),
+            [Path::new("a/dir"), Path::new("b/hard")]
+        );
+        assert_eq!(links_under(&links, "b"), [Path::new("b/hard")]);
+        for path in ["a/dir", "a/dir/skill"] {
+            assert_eq!(link_on_path(&links, path).unwrap(), Path::new("a/dir"));
+        }
+        assert!(link_on_path(&links, "a/directory").is_none());
+        assert!(link_on_path(&links, "").is_none());
+        assert_eq!(fs::read(destination.join("repo/file")).unwrap(), b"1234");
+        assert!(!destination.join("repo/b/hard").exists());
+        assert!(!destination.join("repo/a/dir").is_symlink());
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
     }
 
     #[test]
