@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `npx @open330/agt` failed with `agt: not found` on older npm versions (seen
+  from 9.9 to 11.6), because the platform packages declared the same `agt`
+  command as the main package.
+
 ## [2026.12.28] - 2026-12-28
 
 ### Added
