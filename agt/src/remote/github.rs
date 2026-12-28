@@ -274,7 +274,8 @@ fn extract_archive(reader: impl Read, destination: &Path, limits: ArchiveLimits)
         }
 
         let entry_type = entry.header().entry_type();
-        if !entry_type.is_file() && !entry_type.is_dir() {
+        let is_global_header = entry_type.is_pax_global_extensions();
+        if !entry_type.is_file() && !entry_type.is_dir() && !is_global_header {
             bail!("Archive contains unsupported entry type");
         }
 
@@ -296,6 +297,13 @@ fn extract_archive(reader: impl Read, destination: &Path, limits: ArchiveLimits)
                 "Archive exceeds the {} byte extracted-size limit",
                 limits.max_extracted_size
             );
+        }
+
+        // GitHub starts every tarball with a pax global header that holds the
+        // commit ID. It is metadata, so count it against the limits but never
+        // write it out.
+        if is_global_header {
+            continue;
         }
 
         if !entry
