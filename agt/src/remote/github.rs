@@ -819,6 +819,39 @@ mod tests {
     }
 
     #[test]
+    fn archive_extraction_skips_github_pax_global_header() {
+        // GitHub starts every tarball with this entry, which carries the commit ID.
+        let comment = b"52 comment=0123456789abcdef0123456789abcdef01234567\n";
+        let mut archive = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut archive);
+            let mut header = tar::Header::new_ustar();
+            header.set_entry_type(tar::EntryType::XGlobalHeader);
+            header.set_size(comment.len() as u64);
+            header.set_mode(0o666);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "pax_global_header", &comment[..])
+                .unwrap();
+
+            let mut header = tar::Header::new_ustar();
+            header.set_size(4);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "repo/file", &b"1234"[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let temp = tempfile::TempDir::new().unwrap();
+
+        extract_archive(Cursor::new(&archive), temp.path(), ARCHIVE_LIMITS).unwrap();
+
+        assert_eq!(fs::read(temp.path().join("repo/file")).unwrap(), b"1234");
+        assert!(!temp.path().join("pax_global_header").exists());
+    }
+
+    #[test]
     fn archive_extraction_rejects_non_file_and_directory_entries() {
         let mut archive = Vec::new();
         {
