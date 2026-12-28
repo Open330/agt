@@ -391,7 +391,7 @@ fn install_remote(
 
     ui::info(&format!("Downloading {}...", spec));
 
-    let (tmp_dir, source_path) = remote::fetch_dir(&spec)?;
+    let (tmp_dir, source_path, _) = remote::fetch_dir(&spec)?;
 
     // Verify it's a skill (has SKILL.md)
     if !source_path.join("SKILL.md").exists() {
@@ -590,7 +590,7 @@ fn install_remote_repo(
         "Downloading {}/{}@{}...",
         spec.owner, spec.repo, spec.git_ref
     ));
-    let (tmp_dir, repo_root) = remote::fetch_dir(spec)?;
+    let (tmp_dir, repo_root, _) = remote::fetch_dir(spec)?;
 
     // Discover skills in the repo (directories containing SKILL.md)
     let groups = config::skill_groups(&repo_root);
@@ -2536,7 +2536,7 @@ fn update_single_skill(
         display_name, scope, spec
     ));
 
-    let (tmp_dir, source_path) = remote::fetch_dir(&spec)?;
+    let (tmp_dir, source_path, _) = remote::fetch_dir(&spec)?;
 
     if !source_path.join("SKILL.md").exists() {
         bail!("Remote source no longer contains SKILL.md");

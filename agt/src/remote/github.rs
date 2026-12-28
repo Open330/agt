@@ -335,13 +335,35 @@ fn extract_archive(
 
 /// Links below `path`, relative to the repository root. GitHub puts every
 /// entry under one `<owner>-<repo>-<commit>` directory, which is dropped here.
-fn links_under(links: &[PathBuf], path: &str) -> Vec<String> {
+fn links_under(links: &[PathBuf], path: &str) -> Vec<PathBuf> {
     links
         .iter()
         .map(|link| link.components().skip(1).collect::<PathBuf>())
         .filter(|link| link.starts_with(path))
-        .map(|link| link.display().to_string())
         .collect()
+}
+
+/// The link that `path` is, or goes through, relative to the repository root.
+fn link_on_path(links: &[PathBuf], path: &str) -> Option<PathBuf> {
+    links
+        .iter()
+        .map(|link| link.components().skip(1).collect::<PathBuf>())
+        .find(|link| Path::new(path).starts_with(link))
+}
+
+/// Name the left-out links. The names come from the repository, so they are
+/// quoted with control characters escaped before they reach the terminal.
+fn describe_links(links: &[PathBuf]) -> String {
+    let shown = links
+        .iter()
+        .take(5)
+        .map(|link| format!("{:?}", link.display().to_string()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    match links.len().saturating_sub(5) {
+        0 => shown,
+        n => format!("{shown} and {n} more"),
+    }
 }
 
 /// Download a single file from raw.githubusercontent.com
@@ -371,9 +393,10 @@ pub fn fetch_file(spec: &RemoteSpec) -> Result<Vec<u8>> {
 }
 
 /// Download a directory from GitHub tarball, extract to a temp directory.
-/// Returns (TempDir, path_to_extracted_content).
+/// Returns (TempDir, path_to_extracted_content, links left out of that content),
+/// with the links relative to the repository root.
 /// The TempDir must be kept alive by the caller — dropping it cleans up.
-pub fn fetch_dir(spec: &RemoteSpec) -> Result<(TempDir, PathBuf)> {
+pub fn fetch_dir(spec: &RemoteSpec) -> Result<(TempDir, PathBuf, Vec<PathBuf>)> {
     validate_source_path(&spec.path)?;
 
     let spinner = indicatif::ProgressBar::new_spinner();
@@ -460,6 +483,15 @@ pub fn fetch_dir(spec: &RemoteSpec) -> Result<(TempDir, PathBuf)> {
     ))?;
 
     let target_path = select_extracted_path(&root, &spec.path).with_context(|| {
+        if let Some(link) = link_on_path(&skipped_links, &spec.path) {
+            return format!(
+                "{:?} is a link in {}/{}@{}, and agt does not follow links. Use the path it points to",
+                link.display().to_string(),
+                spec.owner,
+                spec.repo,
+                spec.git_ref
+            );
+        }
         format!(
             "Invalid path '{}' in {}/{}@{}",
             spec.path, spec.owner, spec.repo, spec.git_ref
@@ -470,18 +502,15 @@ pub fn fetch_dir(spec: &RemoteSpec) -> Result<(TempDir, PathBuf)> {
 
     let links = links_under(&skipped_links, &spec.path);
     if !links.is_empty() {
-        let shown = links.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
-        let more = match links.len().saturating_sub(5) {
-            0 => String::new(),
-            n => format!(" and {n} more"),
-        };
         ui::warn(&format!(
-            "Links are not installed. Left out of {}/{}: {shown}{more}",
-            spec.owner, spec.repo
+            "Links are not installed. Left out of {}/{}: {}",
+            spec.owner,
+            spec.repo,
+            describe_links(&links)
         ));
     }
 
-    Ok((tmp_dir, target_path))
+    Ok((tmp_dir, target_path, links))
 }
 
 /// Write .remote-source metadata file
@@ -935,6 +964,16 @@ mod tests {
     }
 
     #[test]
+    fn link_names_are_escaped_and_capped() {
+        let mut links = vec![PathBuf::from("a\u{1b}[2K\r\nb")];
+        assert_eq!(describe_links(&links), r#""a\u{1b}[2K\r\nb""#);
+
+        links.extend((0..6).map(|n| PathBuf::from(format!("l{n}"))));
+        let text = describe_links(&links);
+        assert!(text.ends_with("\"l3\" and 2 more"), "{text}");
+    }
+
+    #[test]
     fn archive_extraction_skips_links_without_following_them() {
         let temp = tempfile::TempDir::new().unwrap();
         let outside = temp.path().join("outside");
@@ -968,8 +1007,16 @@ mod tests {
 
         let links = extract_archive(Cursor::new(&archive), &destination, ARCHIVE_LIMITS).unwrap();
 
-        assert_eq!(links_under(&links, ""), ["a/dir", "b/hard"]);
-        assert_eq!(links_under(&links, "b"), ["b/hard"]);
+        assert_eq!(
+            links_under(&links, ""),
+            [Path::new("a/dir"), Path::new("b/hard")]
+        );
+        assert_eq!(links_under(&links, "b"), [Path::new("b/hard")]);
+        for path in ["a/dir", "a/dir/skill"] {
+            assert_eq!(link_on_path(&links, path).unwrap(), Path::new("a/dir"));
+        }
+        assert!(link_on_path(&links, "a/directory").is_none());
+        assert!(link_on_path(&links, "").is_none());
         assert_eq!(fs::read(destination.join("repo/file")).unwrap(), b"1234");
         assert!(!destination.join("repo/b/hard").exists());
         assert!(!destination.join("repo/a/dir").is_symlink());

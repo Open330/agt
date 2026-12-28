@@ -8,9 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- Remote installs no longer fail when the GitHub repository contains symbolic
-  links. Links are not installed; agt lists the ones left out of the selected
-  directory.
+- A symbolic link anywhere in a GitHub repository no longer blocks every remote
+  install from it. agt does not install links; it warns about the ones it left
+  out, naming up to five. A skill or persona that is itself a link, or whose
+  `SKILL.md` or `PERSONA.md` is one, still cannot be installed.
 
 ## [2026.12.28] - 2026-12-28
 

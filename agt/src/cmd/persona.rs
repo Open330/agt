@@ -458,13 +458,16 @@ fn install_remote(spec_str: &str, global: bool, force: bool) -> Result<()> {
 
     // Try fetching as a directory (tarball)
     match remote::fetch_dir(&spec) {
-        Ok((_tmp_dir, source_path)) => {
+        Ok((_tmp_dir, source_path, links)) => {
+            ensure_remote_persona_file(&source_path, &spec.path, &links)?;
             replace_remote_persona_path(&source_path, &dest, &spec)?;
         }
-        Err(_) => {
+        Err(error) => {
             // Fallback: try single PERSONA.md file
-            let data = remote::fetch_file(&file_spec)
-                .context(format!("Failed to download persona '{}'", persona_name))?;
+            let data = remote::fetch_file(&file_spec).context(format!(
+                "Failed to download persona '{}' ({:#})",
+                persona_name, error
+            ))?;
 
             replace_remote_persona_bytes(&data, &dest, &spec)?;
         }
@@ -487,6 +490,24 @@ fn ensure_remote_persona_destination(dest: &Path, force: bool, persona_name: &st
     } else {
         util::ensure_target_clear(dest, false, persona_name)
     }
+}
+
+/// Refuse a persona directory whose persona file is missing, or was left out
+/// because it is a link, so it never replaces a working persona.
+fn ensure_remote_persona_file(source: &Path, path: &str, links: &[PathBuf]) -> Result<()> {
+    if !source.is_dir() {
+        return Ok(());
+    }
+    if links.contains(&Path::new(path).join("PERSONA.md")) {
+        bail!("PERSONA.md in {path:?} is a link, and agt does not install links");
+    }
+    let has_markdown = fs::read_dir(source)?
+        .flatten()
+        .any(|entry| entry.path().extension().is_some_and(|ext| ext == "md"));
+    if !has_markdown {
+        bail!("No persona file (PERSONA.md or another .md) found in {path:?}");
+    }
+    Ok(())
 }
 
 fn replace_remote_persona_path(
@@ -530,7 +551,7 @@ fn install_remote_repo(spec: &remote::RemoteSpec, global: bool, force: bool) -> 
         "Downloading {}/{}@{}...",
         spec.owner, spec.repo, spec.git_ref
     ));
-    let (_tmp_dir, repo_root) = remote::fetch_dir(spec)?;
+    let (_tmp_dir, repo_root, links) = remote::fetch_dir(spec)?;
 
     // Look for personas/ directory in the repo
     let persona_dir = repo_root.join("personas");
@@ -564,6 +585,12 @@ fn install_remote_repo(spec: &remote::RemoteSpec, global: bool, force: bool) -> 
         };
 
         if !is_persona {
+            continue;
+        }
+        if let Err(error) =
+            ensure_remote_persona_file(&path, &format!("personas/{raw_name}"), &links)
+        {
+            ui::warn(&format!("Skipping persona: {error:#}"));
             continue;
         }
 
@@ -1318,13 +1345,32 @@ fn default_persona_template(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        ensure_remote_persona_destination, install_all_from_library_with,
-        install_single_local_persona_link, install_single_local_persona_link_with,
-        post_persona_install, remove_all_persona_entries, remove_persona_entry,
-        replace_remote_persona_bytes_with, replace_remote_persona_path_with, uninstall_from_roots,
+        ensure_remote_persona_destination, ensure_remote_persona_file,
+        install_all_from_library_with, install_single_local_persona_link,
+        install_single_local_persona_link_with, post_persona_install, remove_all_persona_entries,
+        remove_persona_entry, replace_remote_persona_bytes_with, replace_remote_persona_path_with,
+        uninstall_from_roots,
     };
     use anyhow::bail;
     use std::fs;
+    use std::path::PathBuf;
+
+    #[test]
+    fn remote_persona_needs_a_persona_file_that_is_not_a_link() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let check =
+            |links: &[PathBuf]| ensure_remote_persona_file(temp.path(), "personas/p", links);
+
+        assert!(check(&[])
+            .unwrap_err()
+            .to_string()
+            .contains("No persona file"));
+
+        fs::write(temp.path().join("notes.md"), "notes").unwrap();
+        check(&[PathBuf::from("personas/q/PERSONA.md")]).unwrap();
+        let error = check(&[PathBuf::from("personas/p/PERSONA.md")]).unwrap_err();
+        assert!(error.to_string().contains("is a link"));
+    }
 
     #[test]
     fn forced_local_persona_install_replaces_existing_entry_with_link() {
