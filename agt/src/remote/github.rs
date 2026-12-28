@@ -366,7 +366,40 @@ fn describe_links(links: &[PathBuf]) -> String {
     }
 }
 
-/// Download a single file from raw.githubusercontent.com
+/// Whether a Git tree listing from the GitHub API has `name` as a regular file.
+fn tree_has_regular_file(tree: &serde_json::Value, name: &str) -> bool {
+    tree["tree"].as_array().is_some_and(|entries| {
+        entries.iter().any(|entry| {
+            entry["path"] == name
+                && entry["mode"]
+                    .as_str()
+                    .is_some_and(|mode| mode.starts_with("100"))
+        })
+    })
+}
+
+/// Fail unless `spec.path` is a regular file. raw.githubusercontent.com answers
+/// for a link with the path it points to, which must not pass as file content.
+fn ensure_regular_file(spec: &RemoteSpec) -> Result<()> {
+    let (directory, name) = spec.path.rsplit_once('/').unwrap_or(("", &spec.path));
+    let url = format!(
+        "https://api.github.com/repos/{}/{}/git/trees/{}:{}",
+        spec.owner, spec.repo, spec.git_ref, directory
+    );
+    let response = authed_get(&url)
+        .set("Accept", "application/vnd.github+json")
+        .set("User-Agent", "agt-cli")
+        .call()
+        .with_context(|| format!("Failed to look up {}", spec.path))?;
+    let body = read_bounded(response.into_reader(), MAX_FILE_SIZE, "response")?;
+    let tree = serde_json::from_slice(&body).context("Invalid GitHub tree response")?;
+    if !tree_has_regular_file(&tree, name) {
+        bail!("{:?} is not a regular file in {}", name, directory);
+    }
+    Ok(())
+}
+
+/// Download a single regular file from raw.githubusercontent.com
 pub fn fetch_file(spec: &RemoteSpec) -> Result<Vec<u8>> {
     validate_source_path(&spec.path)?;
     if spec.path.is_empty() {
@@ -376,6 +409,8 @@ pub fn fetch_file(spec: &RemoteSpec) -> Result<Vec<u8>> {
     let spinner = indicatif::ProgressBar::new_spinner();
     spinner.set_message(format!("Fetching {}...", spec.path));
     spinner.enable_steady_tick(std::time::Duration::from_millis(80));
+
+    ensure_regular_file(spec)?;
 
     let url = format!(
         "https://raw.githubusercontent.com/{}/{}/{}/{}",
@@ -961,6 +996,35 @@ mod tests {
 
         assert!(error.to_string().contains("unsupported entry type"));
         assert!(!temp.path().join("repo/pipe").exists());
+    }
+
+    #[test]
+    fn only_regular_tree_entries_count_as_files() {
+        let tree = serde_json::json!({"tree": [
+            {"path": "file.md", "mode": "100644"},
+            {"path": "run.sh", "mode": "100755"},
+            {"path": "link.md", "mode": "120000"},
+            {"path": "dir", "mode": "040000"},
+        ]});
+        assert!(tree_has_regular_file(&tree, "file.md"));
+        assert!(tree_has_regular_file(&tree, "run.sh"));
+        for name in ["link.md", "dir", "missing.md"] {
+            assert!(!tree_has_regular_file(&tree, name), "{name}");
+        }
+        assert!(!tree_has_regular_file(&serde_json::json!({}), "file.md"));
+    }
+
+    #[test]
+    #[ignore = "uses the network"]
+    fn fetch_file_refuses_a_link_on_github() {
+        let fetch =
+            |path| fetch_file(&parse_spec(&format!("vercel-labs/agent-skills/{path}")).unwrap());
+        assert!(fetch("AGENTS.md").unwrap().len() > 100);
+        let error = fetch("CLAUDE.md").unwrap_err();
+        assert!(
+            error.to_string().contains("not a regular file"),
+            "{error:#}"
+        );
     }
 
     #[test]

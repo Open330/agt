@@ -501,9 +501,14 @@ fn ensure_remote_persona_file(source: &Path, path: &str, links: &[PathBuf]) -> R
     if source.join("PERSONA.md").is_file() {
         return Ok(());
     }
-    // Without PERSONA.md any .md can be the persona, so a linked one may be it.
+    // Without PERSONA.md any .md can be the persona, so a linked one may be it,
+    // except for the usual names of repository documents.
     if let Some(link) = links.iter().find(|link| {
-        link.parent() == Some(Path::new(path)) && link.extension().is_some_and(|ext| ext == "md")
+        link.parent() == Some(Path::new(path))
+            && link.extension().is_some_and(|ext| ext == "md")
+            && !["README.md", "CLAUDE.md", "AGENTS.md"]
+                .iter()
+                .any(|name| link.ends_with(name))
     }) {
         bail!(
             "{:?} is a link, and agt does not install links",
@@ -1377,6 +1382,7 @@ mod tests {
 
         fs::write(temp.path().join("notes.md"), "notes").unwrap();
         check(&[PathBuf::from("personas/q/PERSONA.md")]).unwrap();
+        check(&[PathBuf::from("personas/p/CLAUDE.md")]).unwrap();
         for link in ["personas/p/PERSONA.md", "personas/p/reviewer.md"] {
             let error = check(&[PathBuf::from(link)]).unwrap_err();
             assert!(error.to_string().contains("is a link"));
