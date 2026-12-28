@@ -20,8 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of a long-lived `NPM_TOKEN` secret.
 
 ### Fixed
-- Remote installs failed with "Download failed" for every GitHub repository in
-  2026.10.1, because the pax global header in GitHub tarballs was rejected.
+- Remote skill and profile installs failed with "Download failed" in 2026.10.1,
+  and single-persona installs fetched only `PERSONA.md`, because the pax global
+  header in GitHub tarballs was rejected.
 
 ### Deprecated
 - `agt skill install --from` for single skills. Use `agt add skill` or
