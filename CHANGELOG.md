@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Remote installs no longer fail when the GitHub repository contains symbolic
+  links. Links are not installed; agt lists the ones left out of the selected
+  directory.
+
 ## [2026.12.28] - 2026-12-28
 
 ### Added
