@@ -7,6 +7,8 @@ use std::process::Command;
 use tar::Archive;
 use tempfile::TempDir;
 
+use crate::ui;
+
 /// Resolve a GitHub token from environment or `gh auth token`.
 fn get_github_token() -> Option<String> {
     if let Ok(t) = std::env::var("GITHUB_TOKEN") {
@@ -256,10 +258,18 @@ fn read_bounded(mut reader: impl Read, max_size: u64, resource: &str) -> Result<
     Ok(body)
 }
 
-fn extract_archive(reader: impl Read, destination: &Path, limits: ArchiveLimits) -> Result<()> {
+/// Extract regular files and directories, and return the paths of the links it
+/// left out. Links are never created: one could point outside the extraction
+/// directory, and a later entry could then be written through it.
+fn extract_archive(
+    reader: impl Read,
+    destination: &Path,
+    limits: ArchiveLimits,
+) -> Result<Vec<PathBuf>> {
     let mut archive = Archive::new(BoundedReader::new(reader, limits.max_archive_size));
     let mut entry_count = 0u64;
     let mut extracted_size = 0u64;
+    let mut skipped_links = Vec::new();
 
     for entry in archive
         .entries()
@@ -275,7 +285,8 @@ fn extract_archive(reader: impl Read, destination: &Path, limits: ArchiveLimits)
 
         let entry_type = entry.header().entry_type();
         let is_global_header = entry_type.is_pax_global_extensions();
-        if !entry_type.is_file() && !entry_type.is_dir() && !is_global_header {
+        let is_link = entry_type.is_symlink() || entry_type.is_hard_link();
+        if !entry_type.is_file() && !entry_type.is_dir() && !is_global_header && !is_link {
             bail!("Archive contains unsupported entry type");
         }
 
@@ -305,6 +316,11 @@ fn extract_archive(reader: impl Read, destination: &Path, limits: ArchiveLimits)
         if is_global_header {
             continue;
         }
+        if is_link {
+            let path = entry.path().context("Invalid archive link path")?;
+            skipped_links.push(path.into_owned());
+            continue;
+        }
 
         if !entry
             .unpack_in(destination)
@@ -314,7 +330,18 @@ fn extract_archive(reader: impl Read, destination: &Path, limits: ArchiveLimits)
         }
     }
 
-    Ok(())
+    Ok(skipped_links)
+}
+
+/// Links below `path`, relative to the repository root. GitHub puts every
+/// entry under one `<owner>-<repo>-<commit>` directory, which is dropped here.
+fn links_under(links: &[PathBuf], path: &str) -> Vec<String> {
+    links
+        .iter()
+        .map(|link| link.components().skip(1).collect::<PathBuf>())
+        .filter(|link| link.starts_with(path))
+        .map(|link| link.display().to_string())
+        .collect()
 }
 
 /// Download a single file from raw.githubusercontent.com
@@ -375,6 +402,7 @@ pub fn fetch_dir(spec: &RemoteSpec) -> Result<(TempDir, PathBuf)> {
     ];
 
     let mut extracted_root: Option<PathBuf> = None;
+    let mut skipped_links = Vec::new();
 
     for url in &urls {
         // Clean previous attempt
@@ -403,9 +431,10 @@ pub fn fetch_dir(spec: &RemoteSpec) -> Result<(TempDir, PathBuf)> {
         };
         let decoder = GzDecoder::new(Cursor::new(compressed));
 
-        if extract_archive(decoder, tmp_dir.path(), ARCHIVE_LIMITS).is_err() {
-            continue;
-        }
+        skipped_links = match extract_archive(decoder, tmp_dir.path(), ARCHIVE_LIMITS) {
+            Ok(links) => links,
+            Err(_) => continue,
+        };
 
         // Find extracted root directory
         if let Ok(entries) = fs::read_dir(tmp_dir.path()) {
@@ -438,6 +467,20 @@ pub fn fetch_dir(spec: &RemoteSpec) -> Result<(TempDir, PathBuf)> {
     })?;
 
     spinner.finish_and_clear();
+
+    let links = links_under(&skipped_links, &spec.path);
+    if !links.is_empty() {
+        let shown = links.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+        let more = match links.len().saturating_sub(5) {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        ui::warn(&format!(
+            "Links are not installed. Left out of {}/{}: {shown}{more}",
+            spec.owner, spec.repo
+        ));
+    }
+
     Ok((tmp_dir, target_path))
 }
 
@@ -865,13 +908,12 @@ mod tests {
         {
             let mut builder = tar::Builder::new(&mut archive);
             let mut header = tar::Header::new_gnu();
-            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_entry_type(tar::EntryType::Fifo);
             header.set_size(0);
-            header.set_mode(0o777);
-            header.set_link_name("outside").unwrap();
+            header.set_mode(0o644);
             header.set_cksum();
             builder
-                .append_data(&mut header, "repo/link", std::io::empty())
+                .append_data(&mut header, "repo/pipe", std::io::empty())
                 .unwrap();
             builder.finish().unwrap();
         }
@@ -889,7 +931,49 @@ mod tests {
         .unwrap_err();
 
         assert!(error.to_string().contains("unsupported entry type"));
-        assert!(!temp.path().join("repo/link").exists());
+        assert!(!temp.path().join("repo/pipe").exists());
+    }
+
+    #[test]
+    fn archive_extraction_skips_links_without_following_them() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let outside = temp.path().join("outside");
+        let destination = temp.path().join("destination");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&destination).unwrap();
+
+        let mut archive = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut archive);
+            for (kind, path, target) in [
+                (tar::EntryType::Symlink, "repo/a/dir", outside.as_path()),
+                (tar::EntryType::Link, "repo/b/hard", Path::new("repo/file")),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(kind);
+                header.set_size(0);
+                header.set_mode(0o777);
+                builder.append_link(&mut header, path, target).unwrap();
+            }
+            for path in ["repo/a/dir/through", "repo/file"] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(4);
+                header.set_mode(0o644);
+                builder
+                    .append_data(&mut header, path, &b"1234"[..])
+                    .unwrap();
+            }
+            builder.finish().unwrap();
+        }
+
+        let links = extract_archive(Cursor::new(&archive), &destination, ARCHIVE_LIMITS).unwrap();
+
+        assert_eq!(links_under(&links, ""), ["a/dir", "b/hard"]);
+        assert_eq!(links_under(&links, "b"), ["b/hard"]);
+        assert_eq!(fs::read(destination.join("repo/file")).unwrap(), b"1234");
+        assert!(!destination.join("repo/b/hard").exists());
+        assert!(!destination.join("repo/a/dir").is_symlink());
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
     }
 
     #[test]
